@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { z } from "zod";
 import { verifyToken } from "../utils/token.js";
 import User from "../models/User.js";
@@ -5,6 +6,8 @@ import Conversation from "../models/Conversation.js";
 import Message from "../models/Message.js";
 
 const onlineUsers = new Map();
+const activeCalls = new Map();
+const userActiveCalls = new Map();
 
 const getRoom = (conversationId) => `conversation:${conversationId}`;
 
@@ -57,9 +60,214 @@ export const initializeSocket = (io) => {
     }
   });
 
+  const emitToUser = (userId, event, data) => {
+    const sockets = onlineUsers.get(String(userId));
+
+    if (!sockets) return;
+
+    for (const socketId of sockets) {
+      io.to(socketId).emit(event, data);
+    }
+  };
+
+  const finishCall = (callId, reason = "ended") => {
+    const call = activeCalls.get(callId);
+
+    if (!call) return;
+
+    activeCalls.delete(callId);
+    userActiveCalls.delete(call.callerId);
+    userActiveCalls.delete(call.recipientId);
+
+    emitToUser(call.callerId, "call:ended", {
+      callId,
+      reason,
+    });
+
+    emitToUser(call.recipientId, "call:ended", {
+      callId,
+      reason,
+    });
+  };
+
   io.on("connection", (socket) => {
     const user = socket.data.user;
     const userKey = String(user._id);
+
+    // Start a voice call.
+    socket.on("call:start", async (payload, acknowledge) => {
+      const ack = typeof acknowledge === "function" ? acknowledge : () => {};
+
+      try {
+        const { conversationId, offer } = payload || {};
+
+        if (
+          typeof conversationId !== "string" ||
+          !/^[a-f\d]{24}$/i.test(conversationId) ||
+          !offer ||
+          typeof offer !== "object" ||
+          typeof offer.type !== "string" ||
+          typeof offer.sdp !== "string"
+        ) {
+          return ack({
+            success: false,
+            message: "Invalid call data.",
+          });
+        }
+
+        if (userActiveCalls.has(userKey)) {
+          return ack({
+            success: false,
+            message: "You are already in a call.",
+          });
+        }
+
+        const conversation = await Conversation.findOne({
+          _id: conversationId,
+          participants: user._id,
+        }).populate("participants", "userId username avatarUrl");
+
+        if (!conversation || conversation.participants.length !== 2) {
+          return ack({
+            success: false,
+            message: "Conversation not found.",
+          });
+        }
+
+        const recipient = conversation.participants.find(
+          (participant) => String(participant._id) !== userKey,
+        );
+
+        const recipientKey = String(recipient._id);
+
+        if (!onlineUsers.has(recipientKey)) {
+          return ack({
+            success: false,
+            message: "This user is offline.",
+          });
+        }
+
+        if (userActiveCalls.has(recipientKey)) {
+          return ack({
+            success: false,
+            message: "This user is busy.",
+          });
+        }
+
+        const callId = crypto.randomUUID();
+
+        const call = {
+          callId,
+          conversationId,
+          callerId: userKey,
+          recipientId: recipientKey,
+        };
+
+        activeCalls.set(callId, call);
+        userActiveCalls.set(userKey, callId);
+        userActiveCalls.set(recipientKey, callId);
+
+        emitToUser(recipientKey, "call:incoming", {
+          callId,
+          conversationId,
+          offer,
+          caller: {
+            userId: user.userId,
+            username: user.username,
+            avatarUrl: user.avatarUrl,
+          },
+        });
+
+        ack({
+          success: true,
+          callId,
+          message: "Calling...",
+        });
+      } catch (error) {
+        console.error("Call start error:", error);
+
+        ack({
+          success: false,
+          message: "Unable to start call.",
+        });
+      }
+    });
+
+    // Accept an incoming call and send the WebRTC answer.
+    socket.on("call:accept", (payload, acknowledge) => {
+      const ack = typeof acknowledge === "function" ? acknowledge : () => {};
+
+      const { callId, answer } = payload || {};
+      const call = activeCalls.get(callId);
+
+      if (
+        !call ||
+        call.recipientId !== userKey ||
+        !answer ||
+        typeof answer.sdp !== "string" ||
+        answer.type !== "answer"
+      ) {
+        return ack({
+          success: false,
+          message: "Invalid or expired call.",
+        });
+      }
+
+      emitToUser(call.callerId, "call:accepted", {
+        callId,
+        answer,
+      });
+
+      ack({ success: true });
+    });
+
+    // Reject an incoming call.
+    socket.on("call:reject", (payload) => {
+      const { callId } = payload || {};
+      const call = activeCalls.get(callId);
+
+      if (!call || call.recipientId !== userKey) return;
+
+      finishCall(callId, "rejected");
+    });
+
+    // Relay WebRTC ICE candidates between the two participants.
+    socket.on("call:ice-candidate", (payload) => {
+      const { callId, candidate } = payload || {};
+      const call = activeCalls.get(callId);
+
+      if (
+        !call ||
+        (call.callerId !== userKey && call.recipientId !== userKey) ||
+        !candidate ||
+        typeof candidate !== "object"
+      ) {
+        return;
+      }
+
+      const otherUserId =
+        call.callerId === userKey ? call.recipientId : call.callerId;
+
+      emitToUser(otherUserId, "call:ice-candidate", {
+        callId,
+        candidate,
+      });
+    });
+
+    // End an active call.
+    socket.on("call:end", (payload) => {
+      const { callId } = payload || {};
+      const call = activeCalls.get(callId);
+
+      if (
+        !call ||
+        (call.callerId !== userKey && call.recipientId !== userKey)
+      ) {
+        return;
+      }
+
+      finishCall(callId, "ended");
+    });
 
     // Track multiple tabs/devices for the same account.
     if (!onlineUsers.has(userKey)) {
@@ -465,6 +673,15 @@ export const initializeSocket = (io) => {
       );
 
       const userSockets = onlineUsers.get(userKey);
+
+      // End an active call if this user has no remaining connections.
+      if (userSockets && userSockets.size === 1) {
+        const callId = userActiveCalls.get(userKey);
+
+        if (callId) {
+          finishCall(callId, "disconnected");
+        }
+      }
 
       if (userSockets) {
         userSockets.delete(socket.id);

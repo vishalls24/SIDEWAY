@@ -3,7 +3,6 @@ import { socket } from "./lib/socket";
 import "./App.css";
 
 const API = `${import.meta.env.VITE_API_URL || "http://localhost:5000"}/api`;
-const CONVERSATION_ID = "conversation";
 
 async function apiRequest(path, options = {}) {
   const response = await fetch(`${API}${path}`, {
@@ -22,6 +21,76 @@ async function apiRequest(path, options = {}) {
   }
 
   return data;
+}
+
+function SidewayMark({ className = "" }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 40 40"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      aria-label="SIDEWAY"
+    >
+      <path
+        d="M8 9.5C8 7.57 9.57 6 11.5 6H29C30.93 6 32.5 7.57 32.5 9.5V22C32.5 23.93 30.93 25.5 29 25.5H19L11 32V25.5H11.5C9.57 25.5 8 23.93 8 22V9.5Z"
+        fill="currentColor"
+      />
+      <path
+        d="M14 15.5H26M14 20H22"
+        stroke="#7666D2"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function CookiePopup() {
+  const [accepted, setAccepted] = useState(
+    () => localStorage.getItem("sideway_cookie_consent") === "accepted",
+  );
+
+  const allowCookies = () => {
+    localStorage.setItem("sideway_cookie_consent", "accepted");
+    setAccepted(true);
+  };
+
+  if (accepted) return null;
+
+  return (
+    <div className="cookie-overlay">
+      <section
+        className="cookie-popup"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="cookie-title"
+      >
+        <div className="cookie-icon">
+          <i className="ri-shield-check-line" />
+        </div>
+
+        <div className="cookie-content">
+          <p className="eyebrow">A QUICK NOTE</p>
+          <h2 id="cookie-title">A little thing about cookies.</h2>
+          <p>
+            SIDEWAY uses essential cookies to keep you signed in, protect your
+            account, and make conversations work properly. These cookies are
+            necessary for the service.
+          </p>
+          <button
+            className="primary-button cookie-accept"
+            onClick={allowCookies}
+          >
+            Allow cookies <i className="ri-arrow-right-line" />
+          </button>
+          <span className="cookie-footnote">
+            We don't use advertising or tracking cookies in this app.
+          </span>
+        </div>
+      </section>
+    </div>
+  );
 }
 
 function App() {
@@ -51,6 +120,22 @@ function App() {
   const [onlineUsers, setOnlineUsers] = useState({});
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
 
+  // Voice calling state
+  const [callStatus, setCallStatus] = useState("idle");
+  const [incomingCall, setIncomingCall] = useState(null);
+  const [callError, setCallError] = useState("");
+  const [isMuted, setIsMuted] = useState(false);
+
+  // Voice calling refs
+  const callStatusRef = useRef("idle");
+  const peerConnectionRef = useRef(null);
+  const localStreamRef = useRef(null);
+  const remoteAudioRef = useRef(null);
+  const currentCallIdRef = useRef(null);
+  const pendingCandidatesRef = useRef([]);
+  const outgoingCandidatesRef = useRef([]);
+  const callReadyRef = useRef(false);
+
   const messagesEndRef = useRef(null);
   const typingTimeoutRef = useRef(null);
   const activeConversationRef = useRef(null);
@@ -58,6 +143,10 @@ function App() {
   useEffect(() => {
     activeConversationRef.current = activeConversation;
   }, [activeConversation]);
+
+  useEffect(() => {
+    callStatusRef.current = callStatus;
+  }, [callStatus]);
 
   const loadConversations = useCallback(async () => {
     try {
@@ -77,15 +166,299 @@ function App() {
     }
   }, []);
 
+  // Load current user
   useEffect(() => {
     loadCurrentUser();
   }, [loadCurrentUser]);
 
+  // Load conversations
   useEffect(() => {
     if (user) loadConversations();
   }, [user, loadConversations]);
 
-  // Socket connection and authenticated real-time events.
+  // Clean up voice call resources
+  const cleanupCall = () => {
+    if (peerConnectionRef.current) {
+      peerConnectionRef.current.ontrack = null;
+      peerConnectionRef.current.onicecandidate = null;
+      peerConnectionRef.current.onconnectionstatechange = null;
+      peerConnectionRef.current.close();
+      peerConnectionRef.current = null;
+    }
+
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((track) => track.stop());
+      localStreamRef.current = null;
+    }
+
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.pause();
+      remoteAudioRef.current.srcObject = null;
+    }
+
+    currentCallIdRef.current = null;
+    pendingCandidatesRef.current = [];
+    outgoingCandidatesRef.current = [];
+    callReadyRef.current = false;
+
+    setCallStatus("idle");
+    setIncomingCall(null);
+    setIsMuted(false);
+  };
+
+  // Create WebRTC connection
+  const createPeerConnection = (initialCallId) => {
+    const peer = new RTCPeerConnection({
+      iceServers: [
+        {
+          urls: "stun:stun.l.google.com:19302",
+        },
+      ],
+    });
+
+    peerConnectionRef.current = peer;
+
+    peer.onicecandidate = (event) => {
+      if (!event.candidate) return;
+
+      const candidate = event.candidate.toJSON();
+      const callId = currentCallIdRef.current || initialCallId;
+
+      // Queue candidates until the server has registered the call.
+      if (!callReadyRef.current || !callId) {
+        outgoingCandidatesRef.current.push(candidate);
+        return;
+      }
+
+      socket.emit("call:ice-candidate", {
+        callId,
+        candidate,
+      });
+    };
+
+    peer.ontrack = (event) => {
+      if (remoteAudioRef.current) {
+        remoteAudioRef.current.srcObject = event.streams[0];
+
+        remoteAudioRef.current.play().catch(() => {
+          setCallError("Tap the call screen to enable audio playback.");
+        });
+      }
+
+      setCallStatus("connected");
+    };
+
+    peer.onconnectionstatechange = () => {
+      if (peer.connectionState === "failed") {
+        setCallError("Connection failed. Please try calling again.");
+
+        const callId = currentCallIdRef.current;
+        if (callId) {
+          socket.emit("call:end", { callId });
+        }
+
+        cleanupCall();
+      }
+    };
+
+    return peer;
+  };
+
+  // Send queued ICE candidates
+  const flushOutgoingCandidates = (callId) => {
+    callReadyRef.current = true;
+
+    for (const candidate of outgoingCandidatesRef.current) {
+      socket.emit("call:ice-candidate", {
+        callId,
+        candidate,
+      });
+    }
+
+    outgoingCandidatesRef.current = [];
+  };
+
+  // Apply received ICE candidates
+  const flushPendingCandidates = async (peer) => {
+    const candidates = pendingCandidatesRef.current;
+    pendingCandidatesRef.current = [];
+
+    for (const candidate of candidates) {
+      try {
+        await peer.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch (err) {
+        console.error("ICE candidate error:", err);
+      }
+    }
+  };
+
+  const getOtherParticipant = (conversation) =>
+    conversation?.participants?.find(
+      (participant) => participant.userId !== user?.userId,
+    );
+
+  const otherParticipant = getOtherParticipant(activeConversation);
+  const otherIsOnline = otherParticipant
+    ? onlineUsers[otherParticipant.userId] === true
+    : false;
+
+  // Start an outgoing voice call
+  const startVoiceCall = async () => {
+    if (!activeConversation || !socket.connected) {
+      setCallError("Please reconnect to SIDEWAY before calling.");
+      return;
+    }
+
+    if (!otherIsOnline) {
+      setCallError("This person is currently offline.");
+      return;
+    }
+
+    try {
+      setCallError("");
+      setCallStatus("calling");
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: false,
+      });
+
+      localStreamRef.current = stream;
+
+      const peer = createPeerConnection(null);
+
+      stream.getTracks().forEach((track) => {
+        peer.addTrack(track, stream);
+      });
+
+      const offer = await peer.createOffer();
+      await peer.setLocalDescription(offer);
+
+      socket.emit(
+        "call:start",
+        {
+          conversationId: activeConversation._id,
+          offer: peer.localDescription,
+        },
+        (result) => {
+          if (!result?.success) {
+            setCallError(result?.message || "Unable to start call.");
+            cleanupCall();
+            return;
+          }
+
+          currentCallIdRef.current = result.callId;
+          flushOutgoingCandidates(result.callId);
+        },
+      );
+    } catch (err) {
+      console.error("Start call error:", err);
+
+      setCallError(
+        err.name === "NotAllowedError"
+          ? "Microphone permission was denied."
+          : "Unable to access your microphone or start the call.",
+      );
+
+      cleanupCall();
+    }
+  };
+
+  // Accept an incoming voice call
+  const acceptVoiceCall = async () => {
+    if (!incomingCall) return;
+
+    const call = incomingCall;
+
+    try {
+      setCallError("");
+      setCallStatus("connecting");
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: false,
+      });
+
+      localStreamRef.current = stream;
+      currentCallIdRef.current = call.callId;
+
+      const peer = createPeerConnection(call.callId);
+
+      stream.getTracks().forEach((track) => {
+        peer.addTrack(track, stream);
+      });
+
+      await peer.setRemoteDescription(new RTCSessionDescription(call.offer));
+
+      await flushPendingCandidates(peer);
+
+      const answer = await peer.createAnswer();
+      await peer.setLocalDescription(answer);
+
+      socket.emit(
+        "call:accept",
+        {
+          callId: call.callId,
+          answer: peer.localDescription,
+        },
+        (result) => {
+          if (!result?.success) {
+            setCallError(result?.message || "Unable to accept call.");
+            socket.emit("call:end", { callId: call.callId });
+            cleanupCall();
+            return;
+          }
+
+          setIncomingCall(null);
+          flushOutgoingCandidates(call.callId);
+        },
+      );
+    } catch (err) {
+      console.error("Accept call error:", err);
+
+      setCallError(
+        err.name === "NotAllowedError"
+          ? "Microphone permission was denied."
+          : "Unable to connect the call.",
+      );
+
+      socket.emit("call:reject", { callId: call.callId });
+      cleanupCall();
+    }
+  };
+
+  const rejectVoiceCall = () => {
+    if (incomingCall) {
+      socket.emit("call:reject", {
+        callId: incomingCall.callId,
+      });
+    }
+
+    cleanupCall();
+  };
+
+  const endVoiceCall = () => {
+    if (currentCallIdRef.current) {
+      socket.emit("call:end", {
+        callId: currentCallIdRef.current,
+      });
+    }
+
+    cleanupCall();
+  };
+
+  const toggleMute = () => {
+    const stream = localStreamRef.current;
+    if (!stream) return;
+
+    const audioTrack = stream.getAudioTracks()[0];
+    if (!audioTrack) return;
+
+    audioTrack.enabled = !audioTrack.enabled;
+    setIsMuted(!audioTrack.enabled);
+  };
+
+  // Socket connection and real-time events
   useEffect(() => {
     if (!user) return;
 
@@ -93,6 +466,7 @@ function App() {
       setSocketConnected(true);
 
       const current = activeConversationRef.current;
+
       if (current) {
         socket.emit("conversation:join", {
           conversationId: current._id,
@@ -100,7 +474,10 @@ function App() {
       }
     };
 
-    const handleDisconnect = () => setSocketConnected(false);
+    const handleDisconnect = () => {
+      setSocketConnected(false);
+      cleanupCall();
+    };
 
     const handleNewMessage = (message) => {
       const current = activeConversationRef.current;
@@ -114,7 +491,6 @@ function App() {
           return [...previous, message];
         });
 
-        // Automatically mark incoming messages as read.
         if (message.sender?.userId !== user.userId) {
           socket.emit("messages:read", {
             conversationId: current._id,
@@ -139,16 +515,10 @@ function App() {
       );
     };
 
-    const handleUnreadUpdate = () => {
-      loadConversations();
-    };
+    const handleUnreadUpdate = () => loadConversations();
 
-    const handleTyping = (data) => {
-      if (data.isTyping) {
-        setTypingUser(data.userId);
-      } else {
-        setTypingUser("");
-      }
+    const handleTypingUpdate = (data) => {
+      setTypingUser(data.isTyping ? data.userId : "");
     };
 
     const handlePresence = (data) => {
@@ -158,33 +528,111 @@ function App() {
       }));
     };
 
+    // Incoming call
+    const handleIncomingCall = (data) => {
+      if (callStatusRef.current !== "idle") {
+        socket.emit("call:reject", { callId: data.callId });
+        return;
+      }
+
+      currentCallIdRef.current = data.callId;
+      setIncomingCall(data);
+      setCallStatus("incoming");
+      setCallError("");
+    };
+
+    // Other person accepted our call
+    const handleCallAccepted = async (data) => {
+      const peer = peerConnectionRef.current;
+
+      if (!peer || data.callId !== currentCallIdRef.current) {
+        return;
+      }
+
+      try {
+        await peer.setRemoteDescription(new RTCSessionDescription(data.answer));
+
+        await flushPendingCandidates(peer);
+        setCallStatus("connecting");
+      } catch (err) {
+        console.error("Call answer error:", err);
+        setCallError("Unable to establish the call.");
+        endVoiceCall();
+      }
+    };
+
+    // Call ended or rejected
+    const handleCallEnded = (data) => {
+      cleanupCall();
+
+      if (data.reason === "rejected") {
+        setCallError("The other person declined your call.");
+      } else if (data.reason === "disconnected") {
+        setCallError("The other person disconnected.");
+      }
+    };
+
+    // Receive ICE candidates
+    const handleCallCandidate = async (data) => {
+      if (data.callId !== currentCallIdRef.current) return;
+
+      const peer = peerConnectionRef.current;
+
+      if (!peer || !peer.remoteDescription) {
+        pendingCandidatesRef.current.push(data.candidate);
+        return;
+      }
+
+      try {
+        await peer.addIceCandidate(new RTCIceCandidate(data.candidate));
+      } catch (err) {
+        console.error("Received ICE candidate error:", err);
+      }
+    };
+
+    // Register normal socket events
     socket.on("connect", handleConnect);
     socket.on("disconnect", handleDisconnect);
     socket.on("message:new", handleNewMessage);
     socket.on("message:status", handleMessageStatus);
     socket.on("conversation:unread", handleUnreadUpdate);
-    socket.on("typing:update", handleTyping);
+    socket.on("typing:update", handleTypingUpdate);
     socket.on("presence:update", handlePresence);
     socket.on("presence:state", handlePresence);
 
+    // Register voice call events
+    socket.on("call:incoming", handleIncomingCall);
+    socket.on("call:accepted", handleCallAccepted);
+    socket.on("call:ended", handleCallEnded);
+    socket.on("call:ice-candidate", handleCallCandidate);
+
     socket.connect();
 
-    if (socket.connected) handleConnect();
+    if (socket.connected) {
+      handleConnect();
+    }
 
     return () => {
       socket.off("connect", handleConnect);
       socket.off("disconnect", handleDisconnect);
-      //socket.off("message:new", handleNewMessage);
-      //socket.off("message:status", handleMessageStatus);
+      socket.off("message:new", handleNewMessage);
+      socket.off("message:status", handleMessageStatus);
       socket.off("conversation:unread", handleUnreadUpdate);
-      socket.off("typing:update", handleTyping);
+      socket.off("typing:update", handleTypingUpdate);
       socket.off("presence:update", handlePresence);
       socket.off("presence:state", handlePresence);
+
+      socket.off("call:incoming", handleIncomingCall);
+      socket.off("call:accepted", handleCallAccepted);
+      socket.off("call:ended", handleCallEnded);
+      socket.off("call:ice-candidate", handleCallCandidate);
+
+      cleanupCall();
       socket.disconnect();
     };
   }, [user, loadConversations]);
 
-  // Load message history and join the selected conversation.
+  // Load message history and join selected conversation
   useEffect(() => {
     if (!user || !activeConversation) return;
 
@@ -197,9 +645,7 @@ function App() {
     const joinConversation = () => {
       socket.emit(
         "conversation:join",
-        {
-          conversationId: activeConversation._id,
-        },
+        { conversationId: activeConversation._id },
         (result) => {
           if (!result?.success) {
             setError(result?.message || "Unable to join conversation.");
@@ -212,12 +658,17 @@ function App() {
       );
     };
 
-    if (socket.connected) joinConversation();
+    if (socket.connected) {
+      joinConversation();
+    }
+
     socket.on("connect", joinConversation);
 
     apiRequest(`/messages/${activeConversation._id}`)
       .then((data) => {
-        if (!cancelled) setMessages(data.messages || []);
+        if (!cancelled) {
+          setMessages(data.messages || []);
+        }
       })
       .catch((err) => {
         if (!cancelled) setError(err.message);
@@ -238,6 +689,7 @@ function App() {
     };
   }, [user, activeConversation]);
 
+  // Auto-scroll messages
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({
       behavior: "smooth",
@@ -274,7 +726,11 @@ function App() {
       });
 
       setUser(data.user);
-      setAuthForm({ username: "", email: "", password: "" });
+      setAuthForm({
+        username: "",
+        email: "",
+        password: "",
+      });
     } catch (err) {
       setError(err.message);
     } finally {
@@ -283,8 +739,12 @@ function App() {
   };
 
   const handleLogout = async () => {
+    endVoiceCall();
+
     try {
-      await apiRequest("/auth/logout", { method: "POST" });
+      await apiRequest("/auth/logout", {
+        method: "POST",
+      });
     } catch {
       // Clear the local UI even if the network request fails.
     }
@@ -305,11 +765,12 @@ function App() {
     try {
       const data = await apiRequest("/conversations", {
         method: "POST",
-        body: JSON.stringify({ userId: newUserId.trim().toUpperCase() }),
+        body: JSON.stringify({
+          userId: newUserId.trim().toUpperCase(),
+        }),
       });
 
       await loadConversations();
-
       setActiveConversation(data.conversation);
       setNewUserId("");
       setShowNewChat(false);
@@ -325,9 +786,13 @@ function App() {
     event.preventDefault();
 
     const content = messageText.trim();
-    if (!content || !activeConversation || !socket.connected) return;
+
+    if (!content || !activeConversation || !socket.connected) {
+      return;
+    }
 
     setMessageText("");
+
     socket.emit("typing:stop", {
       conversationId: activeConversation._id,
     });
@@ -345,6 +810,7 @@ function App() {
         }
       },
     );
+
     loadConversations();
   };
 
@@ -366,16 +832,18 @@ function App() {
     }, 1200);
   };
 
-  const getOtherParticipant = (conversation) => {
-    return conversation?.participants?.find(
-      (participant) => participant.userId !== user?.userId,
-    );
-  };
-
   const selectConversation = (conversation) => {
     setActiveConversation(conversation);
     setMobileChatOpen(true);
     setError("");
+  };
+
+  const copyUserId = async () => {
+    try {
+      await navigator.clipboard.writeText(user.userId);
+    } catch {
+      setError("Unable to copy your SIDEWAY ID.");
+    }
   };
 
   if (!user) {
@@ -386,7 +854,9 @@ function App() {
 
         <section className="auth-card">
           <div className="brand brand-centered">
-            <div className="brand-symbol">s.</div>
+            <div className="brand-symbol">
+              <SidewayMark />
+            </div>
             <span>sideway</span>
           </div>
 
@@ -455,7 +925,7 @@ function App() {
                 : authMode === "login"
                   ? "Log in"
                   : "Create account"}
-              <span>→</span>
+              <i className="ri-arrow-right-line" />
             </button>
           </form>
 
@@ -475,33 +945,33 @@ function App() {
 
           <p className="auth-footer">A quieter corner of the internet.</p>
         </section>
+
+        <CookiePopup />
       </main>
     );
   }
-
-  const otherParticipant = getOtherParticipant(activeConversation);
-  const otherIsOnline = otherParticipant
-    ? onlineUsers[otherParticipant.userId] === true
-    : false;
 
   return (
     <main className="app-shell">
       <aside className={`sidebar ${mobileChatOpen ? "sidebar-hidden" : ""}`}>
         <div className="sidebar-top">
           <div className="brand">
-            <div className="brand-symbol">s.</div>
+            <div className="brand-symbol">
+              <SidewayMark />
+            </div>
             <span>sideway</span>
           </div>
 
           <button
             className="icon-button new-chat-button"
             title="Start a conversation"
+            aria-label="Start a conversation"
             onClick={() => {
               setShowNewChat(!showNewChat);
               setChatError("");
             }}
           >
-            +
+            <i className="ri-add-circle-line" />
           </button>
         </div>
 
@@ -509,17 +979,15 @@ function App() {
           <div className="avatar avatar-large">
             {user.username?.charAt(0)?.toUpperCase()}
           </div>
+
           <div className="profile-info">
             <strong>{user.username}</strong>
             <span>Your SIDEWAY ID</span>
-            <button
-              className="user-id"
-              onClick={() => navigator.clipboard?.writeText(user.userId)}
-              title="Copy your SIDEWAY ID"
-            >
-              {user.userId} <span>⧉</span>
+            <button className="user-id" onClick={copyUserId}>
+              {user.userId} <i className="ri-file-copy-line" />
             </button>
           </div>
+
           <span
             className={`connection-dot ${socketConnected ? "online" : ""}`}
             title={socketConnected ? "Connected" : "Disconnected"}
@@ -530,6 +998,7 @@ function App() {
           <form className="new-chat-form" onSubmit={handleCreateConversation}>
             <h3>Start a conversation</h3>
             <p>Enter the exact SIDEWAY ID someone shared with you.</p>
+
             <input
               value={newUserId}
               onChange={(event) => setNewUserId(event.target.value)}
@@ -537,7 +1006,9 @@ function App() {
               maxLength={9}
               required
             />
+
             {chatError && <div className="error-message">{chatError}</div>}
+
             <div className="form-actions">
               <button
                 type="button"
@@ -546,6 +1017,7 @@ function App() {
               >
                 Cancel
               </button>
+
               <button
                 className="primary-button small-button"
                 disabled={chatLoading}
@@ -574,10 +1046,12 @@ function App() {
               >
                 <div className="avatar">
                   {participant?.username?.charAt(0)?.toUpperCase() || "?"}
+
                   {onlineUsers[participant?.userId] && (
                     <i className="avatar-online" />
                   )}
                 </div>
+
                 <div className="conversation-details">
                   <strong>{participant?.username || "SIDEWAY user"}</strong>
 
@@ -599,6 +1073,7 @@ function App() {
                       })}
                     </span>
                   )}
+
                   {conversation.unreadCount > 0 && (
                     <span className="unread-badge">
                       {conversation.unreadCount > 99
@@ -606,7 +1081,8 @@ function App() {
                         : conversation.unreadCount}
                     </span>
                   )}
-                  <span className="conversation-arrow">›</span>
+
+                  <i className="ri-arrow-right-s-line conversation-arrow" />
                 </div>
               </button>
             );
@@ -614,14 +1090,18 @@ function App() {
 
           {conversations.length === 0 && (
             <div className="empty-conversations">
-              <div className="empty-icon">✳</div>
+              <div className="empty-icon">
+                <i className="ri-chat-3-line" />
+              </div>
+
               <strong>No conversations yet</strong>
               <p>Start with someone using their SIDEWAY ID.</p>
+
               <button
                 className="text-button"
                 onClick={() => setShowNewChat(true)}
               >
-                Start a conversation →
+                Start a conversation <i className="ri-arrow-right-line" />
               </button>
             </div>
           )}
@@ -632,17 +1112,20 @@ function App() {
             <div className="avatar avatar-small">
               {user.username?.charAt(0)?.toUpperCase()}
             </div>
+
             <div>
               <strong>{user.username}</strong>
               <span>{user.email}</span>
             </div>
           </div>
+
           <button
             className="logout-button"
             onClick={handleLogout}
             title="Log out"
+            aria-label="Log out"
           >
-            ↗
+            <i className="ri-logout-box-r-line" />
           </button>
         </div>
       </aside>
@@ -656,12 +1139,15 @@ function App() {
               <button
                 className="back-button"
                 onClick={() => setMobileChatOpen(false)}
+                aria-label="Back to conversations"
               >
-                ←
+                <i className="ri-arrow-left-line" />
               </button>
+
               <div className="avatar">
                 {otherParticipant.username?.charAt(0)?.toUpperCase()}
               </div>
+
               <div className="chat-header-info">
                 <strong>{otherParticipant.username}</strong>
                 <span>
@@ -670,6 +1156,20 @@ function App() {
                     : "SIDEWAY ID: " + otherParticipant.userId}
                 </span>
               </div>
+
+              <button
+                type="button"
+                className="voice-call-button"
+                onClick={startVoiceCall}
+                disabled={
+                  !otherIsOnline || !socketConnected || callStatus !== "idle"
+                }
+                title={otherIsOnline ? "Start voice call" : "User is offline"}
+                aria-label="Start voice call"
+              >
+                <i className="ri-phone-line" />
+              </button>
+
               <div className={`header-status ${otherIsOnline ? "active" : ""}`}>
                 <i /> {otherIsOnline ? "Online" : "Offline"}
               </div>
@@ -680,10 +1180,13 @@ function App() {
                 <div className="intro-avatar">
                   {otherParticipant.username?.charAt(0)?.toUpperCase()}
                 </div>
+
                 <h2>{otherParticipant.username}</h2>
+
                 <p>
                   You and {otherParticipant.username} are connected on SIDEWAY.
                 </p>
+
                 <span className="intro-date">
                   YOUR CONVERSATION STARTS HERE
                 </span>
@@ -705,23 +1208,25 @@ function App() {
                           {message.sender?.username?.charAt(0)?.toUpperCase()}
                         </div>
                       )}
+
                       <div className="message-content">
                         {!ownMessage && (
                           <span className="message-sender">
                             {message.sender?.username}
                           </span>
                         )}
+
                         <div className="message-bubble">{message.content}</div>
+
                         <span className="message-time">
                           {new Date(message.createdAt).toLocaleTimeString([], {
                             hour: "2-digit",
                             minute: "2-digit",
                           })}
+
                           {ownMessage && (
                             <span
-                              className={`message-status ${
-                                message.status === "read" ? "read" : ""
-                              }`}
+                              className={`message-status ${message.status === "read" ? "read" : ""}`}
                               title={
                                 message.status === "read"
                                   ? "Read"
@@ -731,9 +1236,11 @@ function App() {
                               }
                             >
                               {message.status === "read" ||
-                              message.status === "delivered"
-                                ? "✓✓"
-                                : "✓"}
+                              message.status === "delivered" ? (
+                                <i className="ri-check-double-line" />
+                              ) : (
+                                <i className="ri-check-line" />
+                              )}
                             </span>
                           )}
                         </span>
@@ -758,7 +1265,9 @@ function App() {
             {error && (
               <div className="chat-error">
                 {error}
-                <button onClick={() => setError("")}>×</button>
+                <button onClick={() => setError("")} aria-label="Dismiss error">
+                  <i className="ri-close-line" />
+                </button>
               </div>
             )}
 
@@ -770,14 +1279,17 @@ function App() {
                 maxLength={5000}
                 autoComplete="off"
               />
+
               <span className="composer-hint">Press Enter to send</span>
+
               <button
                 className="send-button"
                 type="submit"
                 disabled={!messageText.trim() || !socketConnected}
                 title="Send message"
+                aria-label="Send message"
               >
-                ↑
+                <i className="ri-send-plane-2-fill" />
               </button>
             </form>
           </>
@@ -786,32 +1298,135 @@ function App() {
             <div className="welcome-art">
               <div className="welcome-orbit orbit-one" />
               <div className="welcome-orbit orbit-two" />
-              <div className="welcome-symbol">s.</div>
-              <span className="welcome-star star-one">✳</span>
-              <span className="welcome-star star-two">✦</span>
+
+              <div className="welcome-symbol">
+                <SidewayMark />
+              </div>
+
+              <span className="welcome-star star-one">
+                <i className="ri-sparkling-2-line" />
+              </span>
+
+              <span className="welcome-star star-two">
+                <i className="ri-sparkling-line" />
+              </span>
             </div>
+
             <p className="eyebrow">YOUR SPACE, YOUR PEOPLE</p>
+
             <h1>
               Good conversations
               <br />
               start somewhere.
             </h1>
+
             <p className="welcome-copy">
               Choose a conversation or connect with someone using their unique
               SIDEWAY ID.
             </p>
+
             <button
               className="primary-button"
               onClick={() => setShowNewChat(true)}
             >
-              Start a conversation <span>→</span>
+              Start a conversation <i className="ri-arrow-right-line" />
             </button>
+
             <span className="welcome-footnote">
               One person. One conversation. No noise.
             </span>
           </div>
         )}
       </section>
+
+      {/* Remote audio stream */}
+      <audio ref={remoteAudioRef} autoPlay playsInline />
+
+      {/* Voice call popup */}
+      {(callStatus !== "idle" || callError) && (
+        <div className="call-overlay">
+          <section className="call-card">
+            <div className="call-avatar">
+              <i className="ri-phone-fill" />
+            </div>
+
+            {incomingCall ? (
+              <>
+                <p className="eyebrow">INCOMING VOICE CALL</p>
+                <h2>{incomingCall.caller.username}</h2>
+
+                <p className="call-description">
+                  {incomingCall.caller.userId} is calling you.
+                </p>
+
+                <div className="call-actions">
+                  <button
+                    className="call-action reject"
+                    onClick={rejectVoiceCall}
+                    aria-label="Reject call"
+                  >
+                    <i className="ri-phone-line" />
+                    <span>Decline</span>
+                  </button>
+
+                  <button
+                    className="call-action accept"
+                    onClick={acceptVoiceCall}
+                    aria-label="Accept call"
+                  >
+                    <i className="ri-phone-fill" />
+                    <span>Accept</span>
+                  </button>
+                </div>
+              </>
+            ) : callStatus !== "idle" ? (
+              <>
+                <p className="eyebrow">SIDEWAY VOICE CALL</p>
+                <h2>{otherParticipant?.username || "SIDEWAY user"}</h2>
+
+                <p className="call-description">
+                  {callStatus === "calling"
+                    ? "Calling..."
+                    : callStatus === "connecting"
+                      ? "Connecting your call..."
+                      : "You're connected."}
+                </p>
+
+                <div className="call-actions">
+                  {callStatus === "connected" && (
+                    <button
+                      className={`call-action mute ${isMuted ? "muted" : ""}`}
+                      onClick={toggleMute}
+                    >
+                      <i
+                        className={isMuted ? "ri-mic-off-line" : "ri-mic-line"}
+                      />
+                      <span>{isMuted ? "Unmute" : "Mute"}</span>
+                    </button>
+                  )}
+
+                  <button className="call-action reject" onClick={endVoiceCall}>
+                    <i className="ri-phone-line" />
+                    <span>End call</span>
+                  </button>
+                </div>
+              </>
+            ) : null}
+
+            {callError && (
+              <div className="call-error">
+                {callError}
+
+                <button onClick={() => setCallError("")} aria-label="Dismiss">
+                  <i className="ri-close-line" />
+                </button>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      <CookiePopup />
     </main>
   );
 }
